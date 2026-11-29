@@ -11,4 +11,14 @@
 	"observability": {
 		"enabled": true,
 	},
+	// Valvets rådata. Skapa bucketen "minnesvalv-data" i dashboarden (R2 > Create bucket) INNAN denna version deployas.
+	"r2_buckets": [
+		{
+			"binding": "VALV",
+			"bucket_name": "minnesvalv-data",
+		},
+	],
+	// Hemligheter sätts i dashboarden (Settings > Variables and Secrets), aldrig här:
+	//   VALV_NYCKEL  – nyckel som krävs för /mcp
+	//   ADMIN_NYCKEL – (valfri) nyckel för engångsuppladdningen POST /admin/seed
 }
