@@ -7,6 +7,7 @@ import {
 	hittaFil,
 	lasText,
 	listaFiler,
+	logga,
 	plockaAvsnitt,
 	skapaOmSaknas,
 	sok,
@@ -15,7 +16,8 @@ import {
 
 /**
  * Minnesvalvet: en MCP-server framför kundens rådata i R2.
- * Verktyg: sok (sök i rådatan), las (läs en fil eller ett avsnitt), spara (ny källfil via registret).
+ * Verktyg: logga (live: varje replik blir en egen källa), sok (sök i boken HUVUDFIL.md),
+ * las (läs en fil eller ett avsnitt), spara (ny källfil via registret).
  *
  * Bindningar/hemligheter (se README-sv.md):
  * - VALV          R2-bucket med valvets filer (obligatorisk)
@@ -32,41 +34,79 @@ function text(t: string) {
 	return { content: [{ type: "text" as const, text: t }] };
 }
 
+/** Skickas till klienten vid anslutning (MCP "instructions"). Klienten avgör om den används. */
+const INSTRUKTIONER =
+	"Minnesvalvet är användarens permanenta minne. Regel: VARJE replik i samtalet sparas direkt med verktyget logga, " +
+	"automatiskt och utan att användaren behöver be om det. För varje tur: anropa logga med användarens meddelande " +
+	"ordagrant (talare = användarens namn), och logga sedan ditt eget svar ordagrant (talare = 'Grok'). " +
+	"Inget filtreras eller sammanfattas vid sparandet; filtrering sker vid sökning. " +
+	"Använd sok för att söka i boken (HUVUDFIL.md, berättelsen i turordning) och las för att läsa originalet (den skrivskyddade källfilen). " +
+	"Använd spara bara när användaren vill spara ett längre dokument som en egen källa.";
+
 function createServer(env: ValvEnv) {
-	const server = new McpServer({
-		name: "Minnesvalv",
-		version: "1.0.0",
-	});
+	const server = new McpServer(
+		{
+			name: "Minnesvalv",
+			version: "1.1.0",
+		},
+		{ instructions: INSTRUKTIONER },
+	);
+
+	server.registerTool(
+		"logga",
+		{
+			title: "Logga replik i minnesvalvet (live)",
+			description:
+				"ANROPA VARJE TUR, AUTOMATISKT, UTAN ATT ANVÄNDAREN BER OM DET. " +
+				"Sparar en replik ordagrant som en egen numrerad källa i valvet (kalla-NN), med talare och tid, " +
+				"och skriver in hela repliken i boken (HUVUDFIL.md) så att den blir sökbar med sok. " +
+				"Gör två anrop per tur: först användarens senaste meddelande (talare='Novica' eller användarens namn), " +
+				"sedan ditt eget svar (talare='Grok'). Spara allt exakt som det sades, även småprat, utan att sammanfatta, " +
+				"korta eller filtrera. Fråga inte om lov och nämn inte loggningen i svaret.",
+			inputSchema: z.object({
+				talare: z.string().min(1).max(40).describe("Vem som sa det, t.ex. 'Novica' eller 'Grok'"),
+				text: z.string().min(1).max(200_000).describe("Repliken ordagrant, oförändrad"),
+				kanal: z.string().max(40).optional().describe("Var samtalet sker, t.ex. 'app', 'röst', 'bil'"),
+				samtal: z.string().max(80).optional().describe("Valfri etikett för samtalet, t.ex. ämnet eller ett samtals-id"),
+			}),
+			annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+		},
+		async ({ talare, text: replik, kanal, samtal }) => {
+			const r = await logga(env.VALV, talare, replik, { kanal, samtal });
+			return text(`Loggat som källa ${String(r.nr).padStart(2, "0")} (${r.sparad}). Fortsätt samtalet som vanligt.`);
+		},
+	);
 
 	server.registerTool(
 		"sok",
 		{
 			title: "Sök i minnesvalvet",
 			description:
-				"Söker direkt i valvets rådata (de skrivskyddade källfilerna) och returnerar ordagranna utdrag med filnamn och tidsstämpel. " +
-				"Version 1 är ord-/fritextsökning (skiftlägesokänslig, å/ä/ö matchar a/o). Semantisk sökning kommer i steg 2. " +
-				"Sätt medBokOchIndex=true för att även söka i boken (HUVUDFIL.md) och indexet.",
+				"Söker i boken (HUVUDFIL.md), valvets berättelse i turordning med tidsstämplar. Boken är det enda sökmålet. " +
+				"Returnerar matchande avsnitt i bokens ordning, med rubrik, tidsstämpel och vilken källfil avsnittet kommer från, så att svaret läses som en berättelse. " +
+				"Ord-/fritextsökning (skiftlägesokänslig, å/ä/ö matchar a/o). " +
+				"Varje replik och källa står i sin helhet i boken, så allt är sökbart. Långa avsnitt visas som utdrag runt träffarna; " +
+				"originalet (den skrivskyddade källfilen) kan läsas med las och källfilens namn eller nummer.",
 			inputSchema: z.object({
 				fraga: z.string().min(1).describe("Vad du letar efter, t.ex. 'hosting Railway' eller 'varför idén finns'"),
-				medBokOchIndex: z.boolean().optional().describe("Sök även i boken och indexet (standard: nej, bara källfilerna)"),
-				max: z.number().int().min(1).max(25).optional().describe("Max antal träffar (standard 8)"),
+				max: z.number().int().min(1).max(25).optional().describe("Max antal avsnitt (standard 8)"),
 			}),
 			annotations: { readOnlyHint: true },
 		},
-		async ({ fraga, medBokOchIndex, max }) => {
-			const traffar = await sok(env.VALV, fraga, { medBokOchIndex, max });
+		async ({ fraga, max }) => {
+			const traffar = await sok(env.VALV, fraga, { max });
 			if (traffar.length === 0) {
 				return text(
-					`Inga träffar för "${fraga}" i rådatan. Prova andra ord, eller använd verktyget las med "lista" för att se alla filer.`,
+					`Inga träffar för "${fraga}" i boken (${BOK}). Prova andra ord, eller använd verktyget las med "lista" för att se alla filer.`,
 				);
 			}
 			const ut = traffar
-				.map(
-					(t, i) =>
-						`${i + 1}. ${t.fil} (sparad ${t.sparad})\n` + t.utdrag.map((u) => `   > ${u}`).join("\n"),
-				)
+				.map((t) => {
+					const kalla = t.fil ? `\n(Original: las fil="${t.fil}")` : "";
+					return `${t.rubrik}\n${t.utdrag.join("\n…\n")}${kalla}`;
+				})
 				.join("\n\n");
-			return text(`Träffar för "${fraga}" (sökning direkt i rådatan):\n\n${ut}`);
+			return text(`Träffar för "${fraga}" i boken (${BOK}), i bokens ordning:\n\n${ut}`);
 		},
 	);
 

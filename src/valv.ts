@@ -14,7 +14,6 @@ export const INDEX = "INDEX.md";
 export const REGISTER = "register.md";
 /** Interna nummerreservationer; visas inte i lista/sök. */
 export const RESERV = ".nummer/";
-const KALLA_RE = /^kalla-(\d{2,})-[a-z0-9.-]+\.md$/;
 
 // ---------- Tid (Europe/Stockholm) ----------
 
@@ -38,6 +37,19 @@ export function stockholmTid(d = new Date()): string {
 	}
 	return `${p("year")}-${p("month")}-${p("day")} ${p("hour")}:${p("minute")} ${zon}`;
 }
+
+/** Klockslag med sekunder i svensk tid, t.ex. "10:59:12". */
+export function stockholmKlocka(d = new Date()): string {
+	return new Intl.DateTimeFormat("sv-SE", {
+		timeZone: "Europe/Stockholm",
+		hour: "2-digit",
+		minute: "2-digit",
+		second: "2-digit",
+		hour12: false,
+	}).format(d);
+}
+
+const vanta = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // ---------- Hjälpare ----------
 
@@ -96,8 +108,10 @@ async function laggTill(
 	nyckel: string,
 	andra: (gammal: string) => string,
 	startInnehall: string,
+	maxForsok = 20,
 ): Promise<void> {
-	for (let forsok = 0; forsok < 5; forsok++) {
+	for (let forsok = 0; forsok < maxForsok; forsok++) {
+		if (forsok > 0) await vanta(10 + Math.random() * 40 * Math.min(forsok, 8));
 		const obj = await bucket.get(nyckel);
 		if (!obj) {
 			const ok = await skapaOmSaknas(bucket, nyckel, andra(startInnehall));
@@ -166,7 +180,8 @@ Nästa lediga nummer: 1
 /** Lägger till en rad i registret före raden "Nästa lediga nummer" och räknar upp den. */
 function registerMedNyRad(gammal: string, rad: RegisterRad): string {
 	const radText = `| ${pad2(rad.nr)} | ${rad.fil} | ${rad.sparad} |`;
-	const nasta = `Nästa lediga nummer: ${rad.nr + 1}`;
+	// Vid snabba samtidiga sparningar kan rader komma i fel ordning; räknaren visar alltid högsta + 1.
+	const nasta = `Nästa lediga nummer: ${Math.max(nastaNummer(gammal), rad.nr + 1)}`;
 	const re = /^Nästa lediga nummer:.*$/m;
 	if (re.test(gammal)) {
 		// Registret är en levande fil; bara raden "Nästa lediga nummer" byts, tabellen växer.
@@ -179,16 +194,44 @@ function registerMedNyRad(gammal: string, rad: RegisterRad): string {
 
 export type SparaResultat = { nr: number; fil: string; sparad: string };
 
+/** Högsta reserverade nummer i .nummer/ (reservationer görs före registerraden, så de ligger alltid före). */
+async function hogstaReservation(bucket: R2Bucket): Promise<number> {
+	let hogst = 0;
+	let cursor: string | undefined;
+	do {
+		const res = await bucket.list({ prefix: RESERV, cursor, limit: 1000 });
+		for (const o of res.objects) {
+			const n = Number(o.key.slice(RESERV.length));
+			if (Number.isFinite(n) && n > hogst) hogst = n;
+		}
+		cursor = res.truncated ? res.cursor : undefined;
+	} while (cursor);
+	return hogst;
+}
+
+export type SparaVal = {
+	/** Varifrån sparningen kom (visas i källfilens rubrik). */
+	kalla?: string;
+};
+
 export async function spara(
 	bucket: R2Bucket,
 	titel: string,
 	text: string,
-	kalla = "MCP-anslutning",
+	val: SparaVal | string = {},
 ): Promise<SparaResultat> {
+	const { kalla = "MCP-anslutning" } = typeof val === "string" ? { kalla: val } : val;
 	const slug = slugga(titel);
-	for (let forsok = 0; forsok < 10; forsok++) {
-		const register = (await lasText(bucket, REGISTER)) ?? REGISTER_START;
-		const nr = nastaNummer(register) + forsok; // forsok > 0 bara om numret redan var taget i R2
+	let bas = 0;
+	for (let forsok = 0; forsok < 30; forsok++) {
+		if (forsok > 0) await vanta(5 + Math.random() * 30);
+		if (forsok % 5 === 0) {
+			// Läs om registret och reservationerna: snabba anrop i följd hinner reservera nummer
+			// innan registret uppdaterats, så nästa nummer = max(register, reservationer) + 1.
+			const register = (await lasText(bucket, REGISTER)) ?? REGISTER_START;
+			bas = Math.max(nastaNummer(register), (await hogstaReservation(bucket)) + 1);
+		}
+		const nr = bas + (forsok % 5);
 		const fil = `kalla-${pad2(nr)}-${slug}.md`;
 		// Krocka aldrig med en befintlig källfil med samma nummer (oavsett slug).
 		const prefix = `kalla-${pad2(nr)}-`;
@@ -224,7 +267,8 @@ export async function spara(
  * Misslyckas detta påverkar det inte källfilen, registret eller boken.
  */
 async function uppdateraIndex(bucket: R2Bucket, fil: string, titel: string, sparad: string) {
-	for (let forsok = 0; forsok < 5; forsok++) {
+	for (let forsok = 0; forsok < 20; forsok++) {
+		if (forsok > 0) await vanta(10 + Math.random() * 40 * Math.min(forsok, 8));
 		const obj = await bucket.get(INDEX);
 		const gammal = obj ? await obj.text() : "# INDEX (valfri genväg, kan vara inaktuell; källfilerna är sanningen)\n";
 		if (gammal.includes(`- ${fil} `)) return;
@@ -237,6 +281,25 @@ async function uppdateraIndex(bucket: R2Bucket, fil: string, titel: string, spar
 			: await bucket.put(INDEX, ny, { onlyIf: new Headers({ "If-None-Match": "*" }) });
 		if (res !== null) return;
 	}
+}
+
+// ---------- Logga (live-sparande: en källa per replik) ----------
+
+/**
+ * Sparar EN replik direkt som en egen numrerad källa (kalla-NN-<talare>-<hh-mm-ss>.md).
+ * Titeln skapas automatiskt av talare + klockslag. Texten sparas ordagrant, inget filtreras.
+ * Registret, boken (hela repliken ordagrant) och indexet uppdateras som vid spara. Källfilen är originalet.
+ */
+export async function logga(
+	bucket: R2Bucket,
+	talare: string,
+	text: string,
+	opts: { kanal?: string; samtal?: string } = {},
+): Promise<SparaResultat> {
+	const vem = talare.trim() || "okand";
+	const titel = `${vem} ${stockholmKlocka()}`;
+	const fran = ["live-replik", opts.kanal, opts.samtal ? `samtal ${opts.samtal}` : ""].filter(Boolean).join(", ");
+	return spara(bucket, titel, text, { kalla: fran });
 }
 
 // ---------- Läs ----------
@@ -283,17 +346,41 @@ export function plockaAvsnitt(text: string, avsnitt: string): string | null {
 
 // ---------- Sök ----------
 
-export type Traff = { fil: string; sparad: string; poang: number; utdrag: string[] };
+export type Traff = {
+	/** Avsnittets rubrik i boken, t.ex. "## 15. Novica 11:02:31 (2026-11-29 11:02 CET) — källa: kalla-15-...md". */
+	rubrik: string;
+	/** Avsnittsnummer i boken, om rubriken har ett. */
+	nr: number | null;
+	/** Tidsstämpel ur rubriken, om den finns. */
+	sparad: string | null;
+	/** Källfilen som avsnittet pekar på, om den finns (läs hela med las). */
+	fil: string | null;
+	/** Position i boken (0 = första avsnittet); träffarna returneras i denna ordning. */
+	ordning: number;
+	poang: number;
+	/** Hela avsnittet om det är kort, annars utdrag runt träffarna. */
+	utdrag: string[];
+};
+
+/** Delar boken i avsnitt: allt före första "## " är inledning, sedan ett avsnitt per "## "-rubrik. */
+export function bokAvsnitt(bok: string): { rubrik: string; text: string }[] {
+	return bok
+		.split(/^(?=## )/m)
+		.map((d) => {
+			const [forsta = "", ...resten] = d.split("\n");
+			return forsta.startsWith("## ")
+				? { rubrik: forsta.trim(), text: resten.join("\n").trim() }
+				: { rubrik: "(inledning)", text: d.trim() };
+		})
+		.filter((d) => d.text.length > 0 || d.rubrik !== "(inledning)");
+}
 
 /**
- * Nyckelords-/fritextsökning direkt i rådatan (version 1).
- * Semantisk sökning (Workers AI-embeddings + Vectorize) är steg 2.
+ * Nyckelords-/fritextsökning i boken (HUVUDFIL.md), det enda sökmålet.
+ * Boken har tidsstämplar och turordning, så träffarna läses som en berättelse.
+ * En enda R2-läsning per sökning. Semantisk sökning (Workers AI + Vectorize) är steg 2.
  */
-export async function sok(
-	bucket: R2Bucket,
-	fraga: string,
-	opts: { medBokOchIndex?: boolean; max?: number } = {},
-): Promise<Traff[]> {
+export async function sok(bucket: R2Bucket, fraga: string, opts: { max?: number } = {}): Promise<Traff[]> {
 	const max = opts.max ?? 8;
 	const ord = Array.from(
 		new Set(
@@ -305,63 +392,68 @@ export async function sok(
 	if (ord.length === 0) return [];
 	const fras = normalisera(fraga.trim());
 
-	const registerText = (await lasText(bucket, REGISTER)) ?? "";
-	const sparadPerFil = new Map(tolkaRegister(registerText).map((r) => [r.fil, r.sparad]));
-
-	const filer = (await listaFiler(bucket)).filter(
-		(k) => KALLA_RE.test(k) || (opts.medBokOchIndex && (k === BOK || k === INDEX)),
-	);
+	const bok = await lasText(bucket, BOK);
+	if (!bok) return [];
 
 	const traffar: Traff[] = [];
-	for (const fil of filer) {
-		const obj = await bucket.get(fil);
-		if (!obj) continue;
-		const text = await obj.text();
-		const norm = normalisera(text);
-		// Normaliseringen tar bort kombinerande tecken; bygg en karta från normaliserad position
-		// till originalposition så att utdragen visas med å, ä, ö.
-		const karta = positionsKarta(text);
-
+	bokAvsnitt(bok).forEach((avsnitt, ordning) => {
+		const hel = `${avsnitt.rubrik}\n${avsnitt.text}`;
+		const norm = normalisera(hel);
 		let poang = 0;
 		const positioner: number[] = [];
 		if (fras.length > 3) {
-			let i = norm.indexOf(fras);
-			while (i !== -1) {
+			for (let i = norm.indexOf(fras); i !== -1; i = norm.indexOf(fras, i + 1)) {
 				poang += 5;
 				positioner.push(i);
-				i = norm.indexOf(fras, i + 1);
 			}
 		}
 		let traffadeOrd = 0;
 		for (const w of ord) {
 			let i = norm.indexOf(w);
 			if (i !== -1) traffadeOrd++;
-			while (i !== -1) {
+			for (; i !== -1; i = norm.indexOf(w, i + 1)) {
 				poang += 1;
 				positioner.push(i);
-				i = norm.indexOf(w, i + 1);
 			}
 		}
-		if (poang === 0) continue;
-		poang += traffadeOrd * 3; // belöna filer som innehåller flera av orden
+		if (poang === 0) return;
+		poang += traffadeOrd * 3; // belöna avsnitt som innehåller flera av orden
 
-		const utdrag: string[] = [];
-		let senast = -Infinity;
-		for (const p of positioner.sort((a, b) => a - b)) {
-			if (p - senast < 300) continue;
-			senast = p;
-			const start = karta[Math.max(0, p - 150)] ?? 0;
-			const slut = karta[Math.min(norm.length, p + 250)] ?? text.length;
-			utdrag.push((start > 0 ? "…" : "") + text.slice(start, slut).replace(/\s+/g, " ").trim() + (slut < text.length ? "…" : ""));
-			if (utdrag.length >= 3) break;
+		const m = avsnitt.rubrik.match(/^##\s*(\d+)\./);
+		const sparad = avsnitt.rubrik.match(/\((\d{4}-\d{2}-\d{2}[^)]*)\)/)?.[1] ?? null;
+		const fil = avsnitt.rubrik.match(/(kalla-\d{2,}-[a-z0-9.-]+\.md)/)?.[1] ?? null;
+
+		let utdrag: string[];
+		if (avsnitt.text.length <= 900) {
+			utdrag = [avsnitt.text];
+		} else {
+			const text = avsnitt.text;
+			const normText = normalisera(text);
+			const karta = positionsKarta(text);
+			const pos: number[] = [];
+			for (const w of [fras, ...ord]) {
+				if (!w) continue;
+				for (let i = normText.indexOf(w); i !== -1; i = normText.indexOf(w, i + 1)) pos.push(i);
+			}
+			utdrag = [];
+			let senast = -Infinity;
+			for (const p of pos.sort((x, y) => x - y)) {
+				if (p - senast < 300) continue;
+				senast = p;
+				const start = karta[Math.max(0, p - 150)] ?? 0;
+				const slut = karta[Math.min(normText.length, p + 250)] ?? text.length;
+				utdrag.push((start > 0 ? "…" : "") + text.slice(start, slut).trim() + (slut < text.length ? "…" : ""));
+				if (utdrag.length >= 3) break;
+			}
+			if (utdrag.length === 0) utdrag = [text.slice(0, 400).trim() + "…"];
 		}
-		const sparad =
-			sparadPerFil.get(fil) ??
-			text.match(/sparad\s+([0-9]{4}-[0-9]{2}-[0-9]{2}[^,)]*)/i)?.[1] ??
-			obj.uploaded.toISOString();
-		traffar.push({ fil, sparad, poang, utdrag });
-	}
-	return traffar.sort((a, b) => b.poang - a.poang).slice(0, max);
+		traffar.push({ rubrik: avsnitt.rubrik, nr: m ? Number(m[1]) : null, sparad, fil, ordning, poang, utdrag });
+	});
+	// De bästa träffarna väljs på poäng, men visas i bokens ordning (som en berättelse).
+	return traffar
+		.sort((a, b) => b.poang - a.poang)
+		.slice(0, max)
+		.sort((a, b) => a.ordning - b.ordning);
 }
 
 /** Karta: index i normaliserad text -> index i originaltext. */
